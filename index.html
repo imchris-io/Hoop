@@ -1,0 +1,461 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<!-- These lines make the page fit an iPhone screen and stop pinch-zooming -->
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>Hoops</title>
+
+<!-- ===================== PART 1: STYLE (how things look) ===================== -->
+<style>
+  html, body {
+    margin: 0;
+    height: 100%;
+    overflow: hidden;            /* no scrolling */
+    background: #1d2b53;
+    font-family: -apple-system, system-ui, sans-serif;
+    color: white;
+    touch-action: none;          /* our swipes are for the game, not the browser */
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
+  }
+  canvas { display: block; }
+
+  /* Score and timer across the top */
+  #hud {
+    position: fixed;
+    top: calc(env(safe-area-inset-top) + 12px);
+    left: 0; right: 0;
+    display: flex;
+    justify-content: space-between;
+    padding: 0 22px;
+    font-size: 30px;
+    font-weight: 800;
+    pointer-events: none;        /* taps go "through" to the game */
+  }
+
+  /* "Flick up to shoot!" message */
+  #hint {
+    position: fixed;
+    bottom: 28%;
+    width: 100%;
+    text-align: center;
+    font-size: 22px;
+    font-weight: 700;
+    opacity: 0.9;
+    pointer-events: none;
+  }
+
+  /* Game-over screen */
+  #overlay {
+    position: fixed;
+    inset: 0;
+    display: none;               /* hidden until time runs out */
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    background: rgba(0, 0, 0, 0.65);
+    text-align: center;
+  }
+  #overlay h1 { margin: 0; font-size: 44px; }
+  #final { font-size: 96px; font-weight: 900; margin: 8px 0; }
+  #overlay button {
+    margin-top: 24px;
+    font-size: 24px;
+    font-weight: 800;
+    padding: 16px 40px;
+    border: none;
+    border-radius: 40px;
+    background: #ff7a1a;
+    color: white;
+  }
+</style>
+</head>
+
+<!-- ===================== PART 2: HTML (what's on the page) ===================== -->
+<body>
+  <canvas id="game"></canvas>
+
+  <div id="hud">
+    <div>🏀 <span id="score">0</span></div>
+    <div>⏱ <span id="time">30</span></div>
+  </div>
+
+  <div id="hint">Flick up to shoot!<br><small>Best: <span id="bestHint">0</span></small></div>
+
+  <div id="overlay">
+    <h1>Time!</h1>
+    <div id="final">0</div>
+    <div>Best: <span id="best">0</span></div>
+    <button id="again">Play Again</button>
+  </div>
+
+<!-- ===================== PART 3: JAVASCRIPT (how it works) ===================== -->
+<script>
+// ---------- 3a. KNOBS: change these to tune the game ----------
+const GAME_SECONDS      = 30;   // length of a round
+const FLIGHT_TIME       = 1.1;  // seconds a perfect shot takes to reach the hoop
+const GRAVITY           = 2.5;  // how hard the ball falls (bigger = higher arcs)
+const FLICK_TARGET      = 2.5;  // the "perfect" flick speed (screen heights per second)
+const FLICK_SENSITIVITY = 0.4;  // 0 = every flick is perfect power, 1 = very touchy
+const AIM               = 0.35; // how much a sideways flick steers the ball
+const BOUNCE            = 0.55; // how bouncy the rim and backboard are
+const FAR               = 0.5;  // things at the hoop look this big (0.5 = half size)
+
+// ---------- 3b. SETUP: grab the page pieces we need ----------
+const canvas  = document.getElementById('game');
+const ctx     = canvas.getContext('2d');
+const scoreEl = document.getElementById('score');
+const timeEl  = document.getElementById('time');
+const hintEl  = document.getElementById('hint');
+const overlay = document.getElementById('overlay');
+
+// Sizes, all worked out from the screen size in resize()
+let W, H, ballR, rimR, floorNear, floorFar, rimY, hoopHeight, depth, boardZ, gravity, perfectVy;
+
+function resize() {
+  const dpr = window.devicePixelRatio || 1;   // iPhones have 2x or 3x pixels
+  W = window.innerWidth;
+  H = window.innerHeight;
+  canvas.width  = W * dpr;
+  canvas.height = H * dpr;
+  canvas.style.width  = W + 'px';
+  canvas.style.height = H + 'px';
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);     // so we can draw in normal units
+
+  ballR      = Math.min(W, H * 0.55) * 0.085; // ball size up close
+  rimR       = ballR * 2.6;                   // rim is 2.6x the ball
+  floorNear  = H * 0.86;                      // where the ball sits
+  floorFar   = H * 0.50;                      // floor line under the hoop
+  rimY       = H * 0.30;                      // where the rim shows on screen
+  hoopHeight = (floorFar - rimY) / FAR;       // how high the rim is in the "world"
+  depth      = H;                             // turns forward distance into pixels
+  boardZ     = rimR * 1.25;                   // backboard sits just behind the rim
+  gravity    = GRAVITY * H;
+  // The upward speed that lands a perfect shot right in the hoop:
+  perfectVy  = (hoopHeight - ballR + gravity * FLIGHT_TIME ** 2 / 2) / FLIGHT_TIME;
+}
+window.addEventListener('resize', resize);
+resize();
+
+// ---------- 3c. GAME STATE: everything that changes while playing ----------
+// The ball lives in a simple 3D world:
+//   x = left/right, y = height off the floor, z = 0 at you, 1 at the hoop
+const ball = {};
+function resetBall() {
+  Object.assign(ball, {
+    x: 0, y: ballR, z: 0,          // position
+    vx: 0, vy: 0, vz: 0,           // speed
+    flying: false, spin: 0,
+    scored: false, touchedRim: false, landedAt: 0
+  });
+}
+resetBall();
+
+let state = 'ready';   // 'ready' -> 'playing' -> 'over'
+let score = 0;
+let timeLeft = GAME_SECONDS;
+let clock = 0;         // seconds since the page opened
+let best = Number(localStorage.getItem('hoopsBest')) || 0;
+let popups = [];       // "Swish!" text that floats up
+document.getElementById('bestHint').textContent = best;
+
+// ---------- 3d. INPUT: turn a finger flick into a shot ----------
+let trail = [];   // recent finger positions
+
+canvas.addEventListener('pointerdown', e => {
+  trail = [{ x: e.clientX, y: e.clientY, t: e.timeStamp }];
+});
+canvas.addEventListener('pointermove', e => {
+  if (trail.length) trail.push({ x: e.clientX, y: e.clientY, t: e.timeStamp });
+});
+canvas.addEventListener('pointerup', e => {
+  if (!trail.length) return;
+  const end = { x: e.clientX, y: e.clientY, t: e.timeStamp };
+  const first = trail[0];
+  // Only look at the last 1/10th of a second: that's the "flick"
+  const start = trail.find(p => end.t - p.t < 100) || first;
+  trail = [];
+
+  if (first.y - end.y < 40) return;          // not a real upward swipe
+  const dx = end.x - start.x;
+  const dy = start.y - end.y;                // upward distance
+  const dt = Math.max(end.t - start.t, 16) / 1000;
+  const speed = dy / dt / H;                 // screen heights per second
+  shoot(speed, dx / Math.max(dy, 1));
+});
+canvas.addEventListener('pointercancel', () => { trail = []; });
+// Stop iPhone Safari from bouncing the page around
+document.addEventListener('touchmove', e => e.preventDefault(), { passive: false });
+
+function shoot(speed, slope) {
+  if (ball.flying || state === 'over' || timeLeft <= 0) return;
+  if (state === 'ready') {                   // first shot starts the clock
+    state = 'playing';
+    hintEl.style.display = 'none';
+  }
+  // Power: 1 = perfect. A faster flick adds power, slower takes it away.
+  let power = 1 + FLICK_SENSITIVITY * (speed / FLICK_TARGET - 1);
+  power = Math.min(1.6, Math.max(0.7, power));
+
+  ball.vy = perfectVy * power;               // up
+  ball.vz = (1 + (power - 1) * 0.6) / FLIGHT_TIME;  // toward the hoop
+  ball.vx = slope * ball.vy * AIM;           // sideways
+  ball.flying = true;
+}
+
+// ---------- 3e. PHYSICS: move the ball a tiny bit each frame ----------
+function update(dt) {
+  clock += dt;
+
+  // Count down the clock
+  if (state === 'playing') {
+    timeLeft = Math.max(0, timeLeft - dt);
+    // Buzzer beater: a ball already in the air still counts
+    if (timeLeft === 0 && !ball.flying) endGame();
+  }
+
+  // Float the popups up and fade them out
+  popups.forEach(p => { p.life -= dt; p.y -= 40 * dt; });
+  popups = popups.filter(p => p.life > 0);
+
+  if (!ball.flying) return;
+
+  const prevY = ball.y;
+  ball.vy -= gravity * dt;                   // gravity pulls down
+  ball.x  += ball.vx * dt;
+  ball.y  += ball.vy * dt;
+  ball.z  += ball.vz * dt;
+  ball.spin += dt * 8;
+
+  hitRim();
+  hitBackboard();
+
+  // Did it go in? Ball center passes down through the rim's circle.
+  const zp = (ball.z - 1) * depth;
+  if (!ball.scored && prevY >= hoopHeight && ball.y < hoopHeight &&
+      Math.hypot(ball.x, zp) < rimR) {
+    ball.scored = true;
+    score++;
+    scoreEl.textContent = score;
+    popups.push({ text: ball.touchedRim ? '+1' : 'Swish!', x: W / 2, y: rimY - 30, life: 1 });
+  }
+
+  // Bounce on the floor, then reset after a moment
+  if (ball.y < ballR) {
+    ball.y = ballR;
+    ball.vy = -ball.vy * 0.5;
+    ball.vx *= 0.7;
+    ball.vz *= 0.7;
+    if (!ball.landedAt) ball.landedAt = clock;
+  }
+  if (ball.landedAt && clock - ball.landedAt > 0.7) resetBall();
+}
+
+// The rim is a ring. If the ball touches it, bounce off.
+function hitRim() {
+  const zp = (ball.z - 1) * depth;
+  const d  = Math.hypot(ball.x, zp) || 0.001;
+  // Closest point on the ring to the ball
+  const ex = ball.x - ball.x / d * rimR;
+  const ey = ball.y - hoopHeight;
+  const ez = zp - zp / d * rimR;
+  const dist = Math.hypot(ex, ey, ez);
+  const minDist = ballR + ballR * 0.12;      // ball radius + rim thickness
+  if (dist >= minDist) return;
+
+  // Direction pointing from rim to ball
+  const ux = ex / dist, uy = ey / dist, uz = ez / dist;
+  // Push the ball out so it isn't stuck inside the rim
+  const push = minDist - dist;
+  ball.x += ux * push;
+  ball.y += uy * push;
+  ball.z += uz * push / depth;
+  // Bounce: flip the part of the speed that's heading into the rim
+  const vzp = ball.vz * depth;
+  const into = ball.vx * ux + ball.vy * uy + vzp * uz;
+  if (into < 0) {
+    ball.vx -= (1 + BOUNCE) * into * ux;
+    ball.vy -= (1 + BOUNCE) * into * uy;
+    ball.vz  = (vzp - (1 + BOUNCE) * into * uz) / depth;
+    ball.touchedRim = true;
+  }
+}
+
+// The backboard is a flat wall behind the rim
+function hitBackboard() {
+  const zp = (ball.z - 1) * depth;
+  const onBoard = Math.abs(ball.x) < rimR * 1.6 &&
+                  ball.y > hoopHeight - rimR * 0.3 &&
+                  ball.y < hoopHeight + rimR * 1.2;
+  const inFront = zp < boardZ;              // hasn't flown over it
+  if (onBoard && inFront && zp + ballR > boardZ && ball.vz > 0) {
+    ball.z  = 1 + (boardZ - ballR) / depth;
+    ball.vz = -ball.vz * 0.75;     // the board is lively
+    ball.touchedRim = true;
+  }
+}
+
+function endGame() {
+  state = 'over';
+  if (score > best) {
+    best = score;
+    localStorage.setItem('hoopsBest', best);
+  }
+  document.getElementById('final').textContent = score;
+  document.getElementById('best').textContent = best;
+  overlay.style.display = 'flex';
+}
+
+document.getElementById('again').addEventListener('click', () => {
+  score = 0;
+  timeLeft = GAME_SECONDS;
+  state = 'ready';
+  scoreEl.textContent = 0;
+  document.getElementById('bestHint').textContent = best;
+  overlay.style.display = 'none';
+  hintEl.style.display = 'block';
+  resetBall();
+});
+
+// ---------- 3f. DRAWING: paint the picture each frame ----------
+// Turn a 3D world spot into a spot on the screen. Farther = smaller and higher up.
+function project(x, y, z) {
+  const s = Math.max(0.15, 1 - (1 - FAR) * z);
+  return {
+    x: W / 2 + x * s,
+    y: floorNear + (floorFar - floorNear) * z - y * s,
+    s: s
+  };
+}
+
+function draw() {
+  // Wall
+  ctx.fillStyle = '#1d2b53';
+  ctx.fillRect(0, 0, W, H);
+  // Wooden floor
+  ctx.fillStyle = '#c98b4f';
+  ctx.fillRect(0, floorFar, W, H - floorFar);
+  ctx.strokeStyle = 'rgba(0,0,0,0.12)';
+  ctx.lineWidth = 2;
+  for (let i = 1; i < 8; i++) {
+    const y = floorFar + (H - floorFar) * (i / 8) ** 1.5;
+    ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke();
+  }
+
+  // Ball's shadow on the floor
+  const sh = project(ball.x, 0, ball.z);
+  ctx.fillStyle = 'rgba(0,0,0,0.25)';
+  ctx.beginPath();
+  ctx.ellipse(sh.x, sh.y, ballR * sh.s, ballR * sh.s * 0.3, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  drawBackboard();
+
+  // Rim shape on screen
+  const rx = rimR * FAR;
+  const ry = project(0, hoopHeight, 1 - rimR / depth).y - rimY;
+
+  // Is the ball inside/behind the hoop? Then draw it before the front of the rim.
+  const behind = ball.z > 1 - (rimR * 1.2) / depth && ball.y < hoopHeight + ballR * 0.3;
+
+  // Back half of the rim
+  ctx.strokeStyle = '#e8401c';
+  ctx.lineWidth = Math.max(3, rx * 0.08);
+  ctx.beginPath(); ctx.ellipse(W / 2, rimY, rx, ry, 0, Math.PI, Math.PI * 2); ctx.stroke();
+
+  if (behind) drawBall();
+  drawNet(rx, ry);
+  // Front half of the rim
+  ctx.strokeStyle = '#ff5a2c';
+  ctx.beginPath(); ctx.ellipse(W / 2, rimY, rx, ry, 0, 0, Math.PI); ctx.stroke();
+  if (!behind) drawBall();
+
+  // Popups
+  ctx.textAlign = 'center';
+  ctx.font = '800 32px -apple-system, system-ui, sans-serif';
+  popups.forEach(p => {
+    ctx.globalAlpha = Math.min(1, p.life * 2);
+    ctx.fillStyle = '#ffe14d';
+    ctx.fillText(p.text, p.x, p.y);
+  });
+  ctx.globalAlpha = 1;
+
+  // Timer on screen
+  timeEl.textContent = Math.ceil(timeLeft);
+}
+
+function drawBackboard() {
+  const z = 1 + boardZ / depth;
+  const tl = project(-rimR * 1.6, hoopHeight + rimR * 1.2, z);  // top-left
+  const br = project( rimR * 1.6, hoopHeight - rimR * 0.3, z);  // bottom-right
+  const floor = project(0, 0, z);
+  // Pole
+  ctx.fillStyle = '#555';
+  ctx.fillRect(W / 2 - 4, br.y, 8, floor.y - br.y);
+  // Board
+  ctx.fillStyle = 'rgba(255,255,255,0.92)';
+  ctx.fillRect(tl.x, tl.y, br.x - tl.x, br.y - tl.y);
+  ctx.strokeStyle = '#e8401c';
+  ctx.lineWidth = 3;
+  ctx.strokeRect(tl.x, tl.y, br.x - tl.x, br.y - tl.y);
+  // Little square above the rim
+  const a = project(-rimR * 0.6, hoopHeight + rimR * 0.65, z);
+  const b = project( rimR * 0.6, hoopHeight, z);
+  ctx.strokeRect(a.x, a.y, b.x - a.x, b.y - a.y);
+}
+
+function drawNet(rx, ry) {
+  const netH = rx * 1.1;
+  ctx.strokeStyle = 'rgba(255,255,255,0.85)';
+  ctx.lineWidth = 1.5;
+  for (let i = 0; i <= 8; i++) {
+    const a = Math.PI * (i / 8);               // front half of the rim
+    const x1 = W / 2 + Math.cos(a) * rx;
+    const y1 = rimY + Math.sin(a) * ry;
+    const x2 = W / 2 + Math.cos(a) * rx * 0.6;
+    const y2 = rimY + netH + Math.sin(a) * ry * 0.6;
+    ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
+  }
+  ctx.beginPath();
+  ctx.ellipse(W / 2, rimY + netH * 0.5, rx * 0.8, ry * 0.8, 0, 0, Math.PI);
+  ctx.ellipse(W / 2, rimY + netH, rx * 0.6, ry * 0.6, 0, 0, Math.PI);
+  ctx.stroke();
+}
+
+function drawBall() {
+  const p = project(ball.x, ball.y, ball.z);
+  const r = ballR * p.s;
+  ctx.save();
+  ctx.translate(p.x, p.y);
+  ctx.rotate(ball.spin);
+  // Orange ball
+  ctx.fillStyle = '#ff7a1a';
+  ctx.beginPath(); ctx.arc(0, 0, r, 0, Math.PI * 2); ctx.fill();
+  // Black seams
+  ctx.strokeStyle = '#3a1a00';
+  ctx.lineWidth = Math.max(1.5, r * 0.07);
+  ctx.beginPath(); ctx.arc(0, 0, r, 0, Math.PI * 2); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(-r, 0); ctx.lineTo(r, 0); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(0, -r); ctx.lineTo(0, r); ctx.stroke();
+  ctx.beginPath(); ctx.arc(-r * 1.3, 0, r * 0.9, -0.8, 0.8); ctx.stroke();
+  ctx.beginPath(); ctx.arc( r * 1.3, 0, r * 0.9, Math.PI - 0.8, Math.PI + 0.8); ctx.stroke();
+  ctx.restore();
+}
+
+// ---------- 3g. GAME LOOP: update + draw, about 60 times a second ----------
+let last = performance.now();
+function loop(now) {
+  const dt = Math.min((now - last) / 1000, 1 / 30);  // seconds since last frame
+  last = now;
+  update(dt);
+  draw();
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
